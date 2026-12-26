@@ -1,0 +1,211 @@
+{
+  "format": "homeplan",
+  "doc": {
+    "schemaVersion": 1,
+    "meta": {
+      "name": "Untitled plan",
+      "created": "2026-12-25T09:55:19.113Z",
+      "modified": "2026-12-25T09:55:19.113Z"
+    },
+    "settings": {
+      "displayUnits": "cm",
+      "gridSize": 100
+    },
+    "levels": {
+      "AwaFo0gCGEIE": {
+        "id": "AwaFo0gCGEIE",
+        "name": "Ground floor",
+        "elevation": 0,
+        "height": 2700
+      }
+    },
+    "levelOrder": [
+      "AwaFo0gCGEIE"
+    ],
+    "entities": {
+      "zc-NuI-0RZ8v": {
+        "id": "zc-NuI-0RZ8v",
+        "type": "wallNode",
+        "levelId": "AwaFo0gCGEIE",
+        "props": {
+          "position": {
+            "x": -10950,
+            "y": 12000
+          }
+        }
+      },
+      "rh5-0xIHKiTn": {
+        "id": "rh5-0xIHKiTn",
+        "type": "wallNode",
+        "levelId": "AwaFo0gCGEIE",
+        "props": {
+          "position": {
+            "x": -8650,
+            "y": 12000
+          }
+        }
+      },
+      "SlGlIw1i0vpi": {
+        "id": "SlGlIw1i0vpi",
+        "type": "wall",
+        "levelId": "AwaFo0gCGEIE",
+        "props": {
+          "start": "zc-NuI-0RZ8v",
+          "end": "rh5-0xIHKiTn",
+          "thickness": 300,
+          "height": 2700
+        }
+      },
+      "BSAL9GkMBLlt": {
+        "id": "BSAL9GkMBLlt",
+        "type": "wallNode",
+        "levelId": "AwaFo0gCGEIE",
+        "props": {
+          "position": {
+            "x": -10950.150941246862,
+            "y": 5860
+          }
+        }
+      },
+      "Ems-uVaDdiBd": {
+        "id": "Ems-uVaDdiBd",
+        "type": "wall",
+        "levelId": "AwaFo0gCGEIE",
+        "props": {
+          "start": "zc-NuI-0RZ8v",
+          "end": "BSAL9GkMBLlt",
+          "thickness": 300,
+          "height": 2700
+        }
+      },
+      "vF-i3FStydr5": {
+        "id": "vF-i3FStydr5",
+        "type": "wallNode",
+        "levelId": "AwaFo0gCGEIE",
+        "props": {
+          "position": {
+            "x": -8650,
+            "y": 11380
+          }
+        }
+      },
+      "qpslB4xnmKQl": {
+        "id": "qpslB4xnmKQl",
+        "type": "wall",
+        "levelId": "AwaFo0gCGEIE",
+        "props": {
+          "start": "rh5-0xIHKiTn",
+          "end": "vF-i3FStydr5",
+          "thickness": 300,
+          "height": 2700
+        }
+      },
+      "yVWZgs_iW8kl": {
+        "id": "yVWZgs_iW8kl",
+        "type": "wallNode",
+        "levelId": "AwaFo0gCGEIE",
+        "props": {
+          "position": {
+            "x": -5650,
+            "y": 11380
+          }
+        }
+      },
+      "0H1swi_DGD7r": {
+        "id": "0H1swi_DGD7r",
+        "type": "wall",
+        "levelId": "AwaFo0gCGEIE",
+        "props": {
+          "start": "vF-i3FStydr5",
+          "end": "yVWZgs_iW8kl",
+          "thickness": 300,
+          "height": 2700
+        }
+      },
+      "ZmF-MFlKqCAl": {
+        "id": "ZmF-MFlKqCAl",
+        "type": "wallNode",
+        "levelId": "AwaFo0gCGEIE",
+        "props": {
+          "position": {
+            "x": -5650,
+            "y": 5860
+          }
+        }
+      },
+      "Z92Jml-QGaSS": {
+        "id": "Z92Jml-QGaSS",
+        "type": "wall",
+        "levelId": "AwaFo0gCGEIE",
+        "props": {
+          "start": "BSAL9GkMBLlt",
+          "end": "ZmF-MFlKqCAl",
+          "thickness": 300,
+          "height": 2700
+        }
+      },
+      "GNqaQaeTWAA6": {
+        "id": "GNqaQaeTWAA6",
+        "type": "wall",
+        "levelId": "AwaFo0gCGEIE",
+        "props": {
+          "start": "ZmF-MFlKqCAl",
+          "end": "yVWZgs_iW8kl",
+          "thickness": 300,
+          "height": 2700
+        }
+      },
+      "J2PWjv5wQyEC": {
+        "id": "J2PWjv5wQyEC",
+        "type": "door",
+        "levelId": "AwaFo0gCGEIE",
+        "props": {
+          "wallId": "0H1swi_DGD7r",
+          "offset": 2200,
+          "width": 900,
+          "height": 2100,
+          "hinge": "start",
+          "side": -1
+        }
+      },
+      "Qa1pgzcq40AH": {
+        "id": "Qa1pgzcq40AH",
+        "type": "window",
+        "levelId": "AwaFo0gCGEIE",
+        "props": {
+          "wallId": "0H1swi_DGD7r",
+          "offset": 800,
+          "width": 900,
+          "height": 1200,
+          "sill": 900
+        }
+      },
+      "736ODc4w9u1X": {
+        "id": "736ODc4w9u1X",
+        "type": "window",
+        "levelId": "AwaFo0gCGEIE",
+        "props": {
+          "wallId": "SlGlIw1i0vpi",
+          "offset": 1500,
+          "width": 900,
+          "height": 1200,
+          "sill": 900
+        }
+      },
+      "vFx2VnBL7OfU": {
+        "id": "vFx2VnBL7OfU",
+        "type": "door",
+        "levelId": "AwaFo0gCGEIE",
+        "props": {
+          "wallId": "Z92Jml-QGaSS",
+          "offset": 4300,
+          "width": 900,
+          "height": 2100,
+          "hinge": "end",
+          "side": 1
+        }
+      }
+    },
+    "plugins": {}
+  }
+}

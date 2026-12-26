@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "blender": {
+      "command": "/home/mvit/Documents/ai_projects/home_p/.venv-blender-mcp/bin/mcp-for-blender",
+      "args": [],
+      "env": {
+        "BLENDER_HOST": "localhost",
+        "BLENDER_PORT": "9876"
+      }
+    }
+  }
+}
