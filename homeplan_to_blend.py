@@ -27,7 +27,16 @@ import bpy
 
 GENERATED_PROP = "homeplan_generated"
 ORIGIN_PROP = "homeplan_origin_mm"
-GENERATED_PREFIXES = ("Wall_", "WindowGlass_", "DoorCutter_", "WindowCutter_")
+GENERATED_PREFIXES = (
+    "Wall_",
+    "WindowGlass_",
+    "DoorCutter_",
+    "WindowCutter_",
+    "Floor_",
+    "Room_",
+    "DoorClearance_",
+    "WindowClearance_",
+)
 GENERATED_EXACT_NAMES = {"Floor"}
 
 
@@ -65,6 +74,11 @@ def parse_args() -> argparse.Namespace:
         "--no-floor",
         action="store_true",
         help="Do not generate or update the Floor slab mesh",
+    )
+    parser.add_argument(
+        "--no-clearances",
+        action="store_true",
+        help="Do not generate door and window opening clearance zones",
     )
     args = parser.parse_args(raw_args)
 
@@ -129,12 +143,16 @@ def get_or_create_material(
     base_color: tuple[float, float, float, float],
     roughness: float,
     transmission: float | None = None,
+    update_existing: bool = True,
 ) -> bpy.types.Material:
-    existing = bpy.data.materials.get(name)
-    if existing is not None:
-        return existing
+    mat = bpy.data.materials.get(name)
+    created = mat is None
+    if created:
+        mat = bpy.data.materials.new(name=name)
+    if not created and not update_existing:
+        return mat
 
-    mat = bpy.data.materials.new(name=name)
+    mat.diffuse_color = base_color
     if mat.node_tree is None:
         mat.use_nodes = True
     bsdf = next(
@@ -146,6 +164,56 @@ def get_or_create_material(
         bsdf.inputs["Roughness"].default_value = roughness
         if transmission is not None and "Transmission Weight" in bsdf.inputs:
             bsdf.inputs["Transmission Weight"].default_value = transmission
+    return mat
+
+
+def get_or_create_wood_material(name: str = "FloorMaterial") -> bpy.types.Material:
+    """Create or update a warm natural oak wood material (viewport color + procedural grain)."""
+    wood_viewport = (0.56, 0.36, 0.19, 1.0)
+    mat = bpy.data.materials.get(name)
+    if mat is None:
+        mat = bpy.data.materials.new(name=name)
+    mat.diffuse_color = wood_viewport
+    if mat.node_tree is None:
+        mat.use_nodes = True
+
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+    nodes.clear()
+
+    out = nodes.new(type="ShaderNodeOutputMaterial")
+    out.location = (500, 0)
+
+    bsdf = nodes.new(type="ShaderNodeBsdfPrincipled")
+    bsdf.location = (220, 0)
+    bsdf.inputs["Roughness"].default_value = 0.42
+    links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+
+    tex_coord = nodes.new(type="ShaderNodeTexCoord")
+    tex_coord.location = (-720, 0)
+
+    mapping = nodes.new(type="ShaderNodeMapping")
+    mapping.location = (-520, 0)
+    # Stretch coordinates along X to form subtle longitudinal wood grain
+    mapping.inputs["Scale"].default_value = (1.5, 14.0, 1.5)
+    links.new(tex_coord.outputs["Object"], mapping.inputs["Vector"])
+
+    noise = nodes.new(type="ShaderNodeTexNoise")
+    noise.location = (-300, 0)
+    noise.inputs["Scale"].default_value = 3.5
+    noise.inputs["Detail"].default_value = 6.0
+    noise.inputs["Roughness"].default_value = 0.55
+    links.new(mapping.outputs["Vector"], noise.inputs["Vector"])
+
+    ramp = nodes.new(type="ShaderNodeValToRGB")
+    ramp.location = (-60, 0)
+    ramp.color_ramp.elements[0].position = 0.25
+    ramp.color_ramp.elements[0].color = (0.34, 0.19, 0.08, 1.0)
+    ramp.color_ramp.elements[1].position = 0.78
+    ramp.color_ramp.elements[1].color = (0.60, 0.39, 0.20, 1.0)
+    links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
+    links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+
     return mat
 
 
@@ -161,7 +229,7 @@ def _clear_generated_objects(plan_col: bpy.types.Collection, include_floor: bool
     """Remove only generated floor-plan objects inside FloorPlan, leaving user objects untouched."""
     to_remove = []
     for obj in list(plan_col.objects):
-        if obj.name == "Floor" and not include_floor:
+        if (obj.name == "Floor" or obj.name.startswith("Floor_")) and not include_floor:
             continue
         if _is_generated_plan_object(obj):
             to_remove.append(obj)
@@ -179,86 +247,137 @@ def _clear_generated_objects(plan_col: bpy.types.Collection, include_floor: bool
     return len(to_remove)
 
 
-def _trace_primary_loop(
+def _extract_room_faces(
     nodes_m: dict[str, tuple[float, float]],
-    wall_edges: list[tuple[str, str, float]],
-) -> tuple[list[tuple[float, float]], list[float]] | None:
+    wall_edges: list[tuple[str, str, float, float]],
+    min_area_m2: float = 0.05,
+) -> list[dict]:
     """
-    Trace the main closed perimeter wall loop from wall edges and orient it
-    counter-clockwise (CCW) so inward normals always point into the room.
-    Returns (loop_points_m, edge_thicknesses_m) or None if no closed loop exists.
+    Extract all bounded interior room faces from a planar wall graph using
+    half-edge face traversal (handles single-room and multi-room plans with
+    T-junctions and 4-way intersections).
+
+    Each wall_edge is (start_id, end_id, thickness_m, height_m).
+    Returns a list of dicts sorted by area descending:
+        {"pts": [(x, y), ...], "thicknesses": [...], "heights": [...], "area": float, "is_balcony": bool}
     """
-    adj: dict[str, list[tuple[str, float]]] = {}
-    for u, v, t in wall_edges:
-        adj.setdefault(u, []).append((v, t))
-        adj.setdefault(v, []).append((u, t))
+    adj: dict[str, list[tuple[float, str]]] = {}
+    edge_meta: dict[tuple[str, str], tuple[float, float]] = {}
+
+    for u, v, thick, height in wall_edges:
+        if u == v or u not in nodes_m or v not in nodes_m:
+            continue
+        p1, p2 = nodes_m[u], nodes_m[v]
+        dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+        if math.hypot(dx, dy) < 1e-6:
+            continue
+        adj.setdefault(u, []).append((math.atan2(dy, dx), v))
+        adj.setdefault(v, []).append((math.atan2(-dy, -dx), u))
+        edge_meta[(u, v)] = (thick, height)
+        edge_meta[(v, u)] = (thick, height)
 
     if not adj:
-        return None
+        return []
 
-    # Prefer starting from a degree-2 corner
-    start_candidates = [nid for nid, nbrs in adj.items() if len(nbrs) == 2]
-    if not start_candidates:
-        return None
+    for u in adj:
+        adj[u].sort(key=lambda item: item[0])
 
-    visited_edges: set[tuple[str, str]] = set()
-    best_loop: tuple[list[tuple[float, float]], list[float]] | None = None
-    best_area = -1.0
+    visited: set[tuple[str, str]] = set()
+    rooms: list[dict] = []
+    max_steps = len(wall_edges) * 2 + 10
 
-    for start in start_candidates:
-        for first_next, first_t in adj[start]:
-            edge_key = (min(start, first_next), max(start, first_next))
-            if edge_key in visited_edges:
+    for u, nbrs in adj.items():
+        for _, v in nbrs:
+            if (u, v) in visited:
                 continue
 
-            node_seq = [start]
-            thick_seq = [first_t]
-            prev = start
-            curr = first_next
-            closed = False
+            face_nodes: list[str] = []
+            cu, cv = u, v
+            steps = 0
+            while (cu, cv) not in visited and steps < max_steps:
+                visited.add((cu, cv))
+                face_nodes.append(cu)
+                cv_nbrs = [n for _, n in adj[cv]]
+                idx = cv_nbrs.index(cu)
+                # Turning to previous CCW neighbor traces minimal CCW bounded faces
+                nxt = cv_nbrs[(idx - 1) % len(cv_nbrs)]
+                cu, cv = cv, nxt
+                steps += 1
 
-            for _ in range(len(wall_edges) + 2):
-                if curr == start:
-                    closed = True
-                    break
-                if curr in node_seq:
-                    break
-                node_seq.append(curr)
-                nbrs = adj.get(curr, [])
-                next_step = None
-                for nxt, t in nbrs:
-                    if nxt != prev:
-                        next_step = (nxt, t)
-                        break
-                if next_step is None:
-                    break
-                prev, curr = curr, next_step[0]
-                thick_seq.append(next_step[1])
+            if cu != u or cv != v or len(face_nodes) < 3:
+                continue
 
-            if closed and len(node_seq) >= 3:
-                for i in range(len(node_seq)):
-                    a = node_seq[i]
-                    b = node_seq[(i + 1) % len(node_seq)]
-                    visited_edges.add((min(a, b), max(a, b)))
+            pts = [nodes_m[nid] for nid in face_nodes]
+            area = 0.5 * sum(
+                pts[i][0] * pts[(i + 1) % len(pts)][1]
+                - pts[(i + 1) % len(pts)][0] * pts[i][1]
+                for i in range(len(pts))
+            )
+            if area < min_area_m2:
+                continue
 
-                pts = [nodes_m[nid] for nid in node_seq]
-                area2 = sum(
-                    pts[i][0] * pts[(i + 1) % len(pts)][1]
-                    - pts[(i + 1) % len(pts)][0] * pts[i][1]
-                    for i in range(len(pts))
-                )
-                abs_area = abs(area2) * 0.5
-                if abs_area > best_area:
-                    best_area = abs_area
-                    if area2 < 0:
-                        # Reverse vertex order and align per-edge thicknesses to reversed edges
-                        pts = list(reversed(pts))
-                        thick_seq = list(reversed(thick_seq))
-                        # Edge i now goes from pts[i] to pts[(i+1)%n], which was the previous edge
-                        thick_seq = [thick_seq[-1]] + thick_seq[:-1]
-                    best_loop = (pts, thick_seq)
+            thicknesses = []
+            heights = []
+            n = len(face_nodes)
+            for i in range(n):
+                a, b = face_nodes[i], face_nodes[(i + 1) % n]
+                t, h = edge_meta[(a, b)]
+                thicknesses.append(t)
+                heights.append(h)
 
-    return best_loop
+            is_balcony = any(h < 2.0 for h in heights)
+            rooms.append(
+                {
+                    "pts": pts,
+                    "thicknesses": thicknesses,
+                    "heights": heights,
+                    "area": area,
+                    "is_balcony": is_balcony,
+                }
+            )
+
+    rooms.sort(key=lambda r: r["area"], reverse=True)
+    return rooms
+
+
+def _simplify_collinear_edges(
+    pts: list[tuple[float, float]],
+    thicknesses: list[float],
+    angle_tol_deg: float = 2.0,
+) -> tuple[list[tuple[float, float]], list[float]]:
+    """Merge consecutive collinear edges along a room boundary so wall measures show full room spans."""
+    if len(pts) <= 3:
+        return pts, thicknesses
+
+    cos_thresh = math.cos(math.radians(angle_tol_deg))
+    cur_pts = list(pts)
+    cur_th = list(thicknesses)
+
+    changed = True
+    while changed and len(cur_pts) > 3:
+        changed = False
+        n = len(cur_pts)
+        for i in range(n):
+            p_prev = cur_pts[(i - 1) % n]
+            p_curr = cur_pts[i]
+            p_next = cur_pts[(i + 1) % n]
+            d1x, d1y = p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]
+            d2x, d2y = p_next[0] - p_curr[0], p_next[1] - p_curr[1]
+            l1, l2 = math.hypot(d1x, d1y), math.hypot(d2x, d2y)
+            if l1 < 1e-6 or l2 < 1e-6:
+                cur_pts.pop(i)
+                cur_th.pop(i)
+                changed = True
+                break
+            dot = (d1x * d2x + d1y * d2y) / (l1 * l2)
+            # Only merge collinear edges if wall thicknesses match closely
+            if dot >= cos_thresh and abs(cur_th[(i - 1) % n] - cur_th[i]) < 0.02:
+                cur_pts.pop(i)
+                cur_th.pop(i)
+                changed = True
+                break
+
+    return cur_pts, cur_th
 
 
 def _intersect_2d_lines(
@@ -282,6 +401,7 @@ def _compute_inner_wall_segments(
     z: float = 0.02,
 ) -> list[list[float]]:
     """Offset each CCW room edge inward by half its wall thickness and intersect adjacent faces."""
+    pts, thicknesses = _simplify_collinear_edges(pts, thicknesses)
     n = len(pts)
     offset_lines: list[tuple[tuple[float, float], tuple[float, float]]] = []
     for i in range(n):
@@ -311,17 +431,300 @@ def _compute_inner_wall_segments(
     for i in range(n):
         a = inner_corners[i]
         b = inner_corners[(i + 1) % n]
-        segments.append([a[0], a[1], z, b[0], b[1], z])
+        if math.hypot(b[0] - a[0], b[1] - a[1]) >= 0.15:
+            segments.append([a[0], a[1], z, b[0], b[1], z])
     return segments
 
 
+def _point_in_polygon(px: float, py: float, poly: list[tuple[float, float]]) -> bool:
+    """Standard ray-casting point-in-polygon test."""
+    inside = False
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / ((yj - yi) or 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _create_room_marker(
+    room_name: str,
+    location: tuple[float, float, float],
+    area_m2: float | None,
+    plan_col: bpy.types.Collection,
+) -> bpy.types.Object:
+    """Create a named Empty marker at the room anchor for Outliner/MCP reference."""
+    obj = bpy.data.objects.new(f"Room_{room_name}", None)
+    obj.empty_display_type = "PLAIN_AXES"
+    obj.empty_display_size = 0.12
+    obj.location = location
+    obj.show_name = False
+    obj[GENERATED_PROP] = True
+    obj["room_name"] = room_name
+    if area_m2 is not None:
+        obj["room_area_m2"] = round(area_m2, 2)
+    plan_col.objects.link(obj)
+    return obj
+
+
+def get_or_create_clearance_material(
+    name: str,
+    color_rgba: tuple[float, float, float, float],
+) -> bpy.types.Material:
+    """Create or update a translucent architectural clearance material."""
+    mat = bpy.data.materials.get(name)
+    if mat is None:
+        mat = bpy.data.materials.new(name=name)
+    mat.diffuse_color = color_rgba
+    if mat.node_tree is None:
+        mat.use_nodes = True
+    bsdf = next(
+        (n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"),
+        None,
+    )
+    if bsdf is not None:
+        bsdf.inputs["Base Color"].default_value = (color_rgba[0], color_rgba[1], color_rgba[2], 1.0)
+        bsdf.inputs["Roughness"].default_value = 0.4
+        if "Alpha" in bsdf.inputs:
+            bsdf.inputs["Alpha"].default_value = color_rgba[3]
+    if hasattr(mat, "blend_method"):
+        try:
+            mat.blend_method = "BLEND"
+        except Exception:
+            pass
+    return mat
+
+
+def _add_sector_with_cage(
+    bm: bmesh.types.BMesh,
+    hinge_xy: tuple[float, float],
+    closed_dir: tuple[float, float],
+    open_dir: tuple[float, float],
+    radius: float,
+    z_bot: float,
+    z_top: float,
+    segments: int = 20,
+) -> None:
+    """
+    Add a 90-degree flat swing sector at z_bot plus a clean edges-only 3D height
+    envelope up to z_top (visible as architectural lines without occluding rooms).
+    """
+    hx, hy = hinge_xy
+    cx, cy = closed_dir
+    ox, oy = open_dir
+
+    # Bottom flat sector vertices (hinge + arc from closed_dir to open_dir)
+    v_hinge_bot = bm.verts.new((hx, hy, z_bot))
+    arc_bot = []
+    for k in range(segments + 1):
+        theta = (math.pi * 0.5) * (k / segments)
+        ct, st = math.cos(theta), math.sin(theta)
+        px = hx + (cx * ct + ox * st) * radius
+        py = hy + (cy * ct + oy * st) * radius
+        arc_bot.append(bm.verts.new((px, py, z_bot)))
+
+    # Flat sector face on z_bot (ensure normal points +Z via signed area)
+    face_verts = [v_hinge_bot] + arc_bot
+    cross_z = cx * oy - cy * ox
+    if cross_z < 0:
+        face_verts = [v_hinge_bot] + list(reversed(arc_bot))
+    try:
+        bm.faces.new(face_verts)
+    except ValueError:
+        pass
+
+    # Top edges-only 3D clearance outline at z_top + 3 vertical guide edges
+    v_hinge_top = bm.verts.new((hx, hy, z_top))
+    arc_top = [bm.verts.new((v.co.x, v.co.y, z_top)) for v in arc_bot]
+
+    bm.edges.new((v_hinge_bot, v_hinge_top))
+    bm.edges.new((arc_bot[0], arc_top[0]))
+    bm.edges.new((arc_bot[-1], arc_top[-1]))
+    bm.edges.new((v_hinge_top, arc_top[0]))
+    bm.edges.new((v_hinge_top, arc_top[-1]))
+    for k in range(segments):
+        bm.edges.new((arc_top[k], arc_top[k + 1]))
+
+
+def _create_door_clearance(
+    name: str,
+    meta: dict,
+    offset_m: float,
+    width_m: float,
+    height_m: float,
+    hinge: str,
+    side: int,
+    mat: bpy.types.Material,
+    collection: bpy.types.Collection,
+) -> bpy.types.Object:
+    """Create a 90-degree door swing floor sector + 3D height cage."""
+    ux, uy = meta["u"]
+    # In Blender's right-handed XY plane, side * (-uy, ux) matches floorplanner.space swing direction
+    side_sign = 1.0 if side >= 0 else -1.0
+    nx, ny = -uy * side_sign, ux * side_sign
+
+    ox = meta["p1"][0] + ux * offset_m
+    oy = meta["p1"][1] + uy * offset_m
+
+    # Anchor hinge on the inner wall face on the swing side
+    half_w = width_m * 0.5
+    half_t = meta["thickness"] * 0.5
+    if hinge == "end":
+        hx = ox + ux * half_w + nx * half_t
+        hy = oy + uy * half_w + ny * half_t
+        closed_dir = (-ux, -uy)
+    else:
+        hx = ox - ux * half_w + nx * half_t
+        hy = oy - uy * half_w + ny * half_t
+        closed_dir = (ux, uy)
+
+    z_bot = meta["elevation"] + 0.008
+    z_top = meta["elevation"] + height_m
+
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    _add_sector_with_cage(bm, (hx, hy), closed_dir, (nx, ny), width_m, z_bot, z_top)
+    bm.to_mesh(mesh)
+    bm.free()
+
+    obj = bpy.data.objects.new(name, mesh)
+    collection.objects.link(obj)
+    obj[GENERATED_PROP] = True
+    obj["opening_type"] = "door"
+    obj["opening_width_cm"] = round(width_m * 100.0, 1)
+    obj["opening_height_cm"] = round(height_m * 100.0, 1)
+    obj.data.materials.append(mat)
+    obj.color = (0.95, 0.52, 0.12, 0.45)
+    obj.show_transparent = True
+    obj.hide_select = True
+    return obj
+
+
+def _resolve_window_inward_normal(
+    ox: float,
+    oy: float,
+    ux: float,
+    uy: float,
+    rooms: list[dict],
+) -> tuple[float, float]:
+    """Determine which side of a window wall points into an interior room (preferring non-balcony)."""
+    nx, ny = -uy, ux
+    probe = 0.55
+    p_plus = (ox + nx * probe, oy + ny * probe)
+    p_minus = (ox - nx * probe, oy - ny * probe)
+
+    def room_score(pt: tuple[float, float]) -> int:
+        best = 0
+        for r in rooms:
+            if _point_in_polygon(pt[0], pt[1], r["pts"]):
+                best = max(best, 1 if r["is_balcony"] else 2)
+        return best
+
+    s_plus = room_score(p_plus)
+    s_minus = room_score(p_minus)
+    if s_minus > s_plus:
+        return (-nx, -ny)
+    return (nx, ny)
+
+
+def _create_window_clearance(
+    name: str,
+    meta: dict,
+    offset_m: float,
+    width_m: float,
+    height_m: float,
+    sill_m: float,
+    rooms: list[dict],
+    hinge: str | None,
+    mat: bpy.types.Material,
+    collection: bpy.types.Collection,
+) -> bpy.types.Object:
+    """
+    Create inward window opening clearance zone from sill_m up to sill_m + height_m:
+      - If width > 1.05 m (and no single hinge specified): double-leaf (two symmetric 90° arcs of radius width/2).
+      - If hinge is specified ('start' or 'end'): single 90° arc of radius width.
+      - Otherwise (single-leaf width <= 1.05 m, hinge unspecified): full width x width inward clearance
+        envelope so either left- or right-hinged casements stay unobstructed above the sill.
+    """
+    ux, uy = meta["u"]
+    ox = meta["p1"][0] + ux * offset_m
+    oy = meta["p1"][1] + uy * offset_m
+    nx, ny = _resolve_window_inward_normal(ox, oy, ux, uy, rooms)
+
+    half_w = width_m * 0.5
+    half_t = meta["thickness"] * 0.5
+    jamb_start = (ox - ux * half_w + nx * half_t, oy - uy * half_w + ny * half_t)
+    jamb_end = (ox + ux * half_w + nx * half_t, oy + uy * half_w + ny * half_t)
+
+    z_bot = meta["elevation"] + sill_m
+    z_top = meta["elevation"] + sill_m + height_m
+
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+
+    if hinge in ("start", "end"):
+        if hinge == "end":
+            _add_sector_with_cage(bm, jamb_end, (-ux, -uy), (nx, ny), width_m, z_bot, z_top)
+        else:
+            _add_sector_with_cage(bm, jamb_start, (ux, uy), (nx, ny), width_m, z_bot, z_top)
+        leaf_mode = f"single_{hinge}"
+    elif width_m > 1.05:
+        # Double-leaf casement window: two symmetrical inward 90° leaves
+        leaf_r = width_m * 0.5
+        _add_sector_with_cage(bm, jamb_start, (ux, uy), (nx, ny), leaf_r, z_bot, z_top)
+        _add_sector_with_cage(bm, jamb_end, (-ux, -uy), (nx, ny), leaf_r, z_bot, z_top)
+        leaf_mode = "double_leaf"
+    else:
+        # Single-leaf casement window (either hinge possible): full W x W inward clearance above sill
+        depth = width_m
+        p0 = jamb_start
+        p1 = jamb_end
+        p2 = (jamb_end[0] + nx * depth, jamb_end[1] + ny * depth)
+        p3 = (jamb_start[0] + nx * depth, jamb_start[1] + ny * depth)
+        bot = [bm.verts.new((x, y, z_bot)) for x, y in (p0, p1, p2, p3)]
+        top = [bm.verts.new((x, y, z_top)) for x, y in (p0, p1, p2, p3)]
+        cross_z = ux * ny - uy * nx
+        face_verts = bot if cross_z >= 0 else list(reversed(bot))
+        try:
+            bm.faces.new(face_verts)
+        except ValueError:
+            pass
+        for k in range(4):
+            bm.edges.new((bot[k], top[k]))
+            bm.edges.new((top[k], top[(k + 1) % 4]))
+        leaf_mode = "single_full"
+
+    bm.to_mesh(mesh)
+    bm.free()
+
+    obj = bpy.data.objects.new(name, mesh)
+    collection.objects.link(obj)
+    obj[GENERATED_PROP] = True
+    obj["opening_type"] = "window"
+    obj["opening_leaf_mode"] = leaf_mode
+    obj["opening_width_cm"] = round(width_m * 100.0, 1)
+    obj["opening_height_cm"] = round(height_m * 100.0, 1)
+    obj["opening_sill_cm"] = round(sill_m * 100.0, 1)
+    obj.data.materials.append(mat)
+    obj.color = (0.18, 0.68, 0.96, 0.40)
+    obj.show_transparent = True
+    obj.hide_select = True
+    return obj
+
+
 def _create_floor_slab(
+    name: str,
     pts: list[tuple[float, float]],
     elevation_m: float,
     plan_col: bpy.types.Collection,
+    *,
+    is_balcony: bool = False,
 ) -> bpy.types.Object:
     """Create a 5 cm thick floor slab whose top surface sits strictly at elevation_m."""
-    mesh = bpy.data.meshes.new("Floor")
+    mesh = bpy.data.meshes.new(name)
     bm = bmesh.new()
 
     top_verts = [bm.verts.new((x, y, elevation_m)) for x, y in pts]
@@ -338,17 +741,22 @@ def _create_floor_slab(
     bm.to_mesh(mesh)
     bm.free()
 
-    floor_obj = bpy.data.objects.new("Floor", mesh)
+    floor_obj = bpy.data.objects.new(name, mesh)
     plan_col.objects.link(floor_obj)
     floor_obj[GENERATED_PROP] = True
 
-    floor_mat = get_or_create_material(
-        "FloorMaterial",
-        base_color=(0.76, 0.72, 0.64, 1.0),
-        roughness=0.65,
-    )
-    floor_obj.data.materials.append(floor_mat)
-    floor_obj.color = (0.76, 0.72, 0.64, 1.0)
+    if is_balcony:
+        mat = get_or_create_material(
+            "BalconyFloorMaterial",
+            base_color=(0.68, 0.70, 0.72, 1.0),
+            roughness=0.75,
+        )
+        floor_obj.color = (0.68, 0.70, 0.72, 1.0)
+    else:
+        mat = get_or_create_wood_material("FloorMaterial")
+        floor_obj.color = (0.56, 0.36, 0.19, 1.0)
+
+    floor_obj.data.materials.append(mat)
     return floor_obj
 
 
@@ -358,6 +766,7 @@ def update_floorplan(
     is_fresh: bool,
     recenter: bool = False,
     build_floor: bool = True,
+    build_clearances: bool = True,
 ) -> dict[str, int]:
     scene = bpy.context.scene
     view_layer = bpy.context.view_layer
@@ -406,6 +815,17 @@ def update_floorplan(
     # Remove ONLY previously generated walls/windows/(floor) in FloorPlan
     removed_count = _clear_generated_objects(plan_col, include_floor=build_floor)
 
+    # Manage separate OpeningClearances collection (preserves visibility toggle)
+    clear_col = bpy.data.collections.get("OpeningClearances")
+    prev_clear_hide_viewport = clear_col.hide_viewport if clear_col else False
+    if build_clearances:
+        if clear_col is None:
+            clear_col = bpy.data.collections.new("OpeningClearances")
+            scene.collection.children.link(clear_col)
+        clear_col.hide_select = False
+        clear_col.hide_viewport = False
+        removed_count += _clear_generated_objects(clear_col, include_floor=False)
+
     levels = doc.get("levels", {})
     entities = doc.get("entities", {})
 
@@ -421,6 +841,7 @@ def update_floorplan(
     }
     doors = [e for e in entities.values() if e.get("type") == "door"]
     windows = [e for e in entities.values() if e.get("type") == "window"]
+    room_entities = [e for e in entities.values() if e.get("type") == "room"]
 
     if not nodes or not walls:
         raise ValueError("No wall nodes or walls found in the plan.")
@@ -444,10 +865,15 @@ def update_floorplan(
 
     nodes_m = {nid: pt_to_m(pos) for nid, pos in nodes.items()}
 
-    # 1. Create walls
+    # 1. Create walls (matte white)
+    wall_mat = get_or_create_material(
+        "WallMaterial",
+        base_color=(0.97, 0.97, 0.96, 1.0),
+        roughness=0.85,
+    )
     wall_objects: dict[str, bpy.types.Object] = {}
     wall_meta: dict[str, dict] = {}
-    wall_edges: list[tuple[str, str, float]] = []
+    wall_edges: list[tuple[str, str, float, float]] = []
     min_elevation_m = 0.0
     elevations: list[float] = []
 
@@ -482,7 +908,8 @@ def update_floorplan(
             rotation_z=angle,
             collection=plan_col,
         )
-        wall_obj.color = (0.87, 0.87, 0.85, 1.0)
+        wall_obj.data.materials.append(wall_mat)
+        wall_obj.color = (0.98, 0.98, 0.97, 1.0)
 
         wall_objects[wid] = wall_obj
         wall_meta[wid] = {
@@ -492,7 +919,7 @@ def update_floorplan(
             "thickness": thickness_m,
             "elevation": elevation_m,
         }
-        wall_edges.append((start_id, end_id, thickness_m))
+        wall_edges.append((start_id, end_id, thickness_m, height_m))
 
     if elevations:
         min_elevation_m = min(elevations)
@@ -571,19 +998,153 @@ def update_floorplan(
         glass.color = (0.50, 0.78, 0.96, 0.45)
         window_count += 1
 
-    # 4. Update Floor slab & interior wall measurement segments from closed room loop
+    # 4. Update per-room Floor slabs, room labels, & interior wall measurement segments
     floor_created = 0
-    loop = _trace_primary_loop(nodes_m, wall_edges)
-    if loop is not None:
-        loop_pts, loop_thicknesses = loop
-        plan_col["inner_wall_segments"] = _compute_inner_wall_segments(
-            loop_pts, loop_thicknesses, z=min_elevation_m + 0.02
+    label_created = 0
+    rooms = _extract_room_faces(nodes_m, wall_edges)
+
+    # Parse room label anchors from data.json
+    parsed_labels: list[dict] = []
+    for re_ent in room_entities:
+        rprops = re_ent.get("props", {})
+        rname = str(rprops.get("name", "")).strip()
+        anchor = rprops.get("anchor")
+        if not rname or not anchor:
+            continue
+        rlevel = levels.get(re_ent.get("levelId"), {})
+        relev = to_m(rlevel.get("elevation", 0.0))
+        ax, ay = pt_to_m(anchor)
+        parsed_labels.append(
+            {
+                "name": rname,
+                "x": ax,
+                "y": ay,
+                "z": relev,
+                "matched": False,
+                "area": None,
+            }
         )
-        if build_floor:
-            _create_floor_slab(loop_pts, min_elevation_m, plan_col)
-            floor_created = 1
+
+    if rooms:
+        all_inner_segments: list[list[float]] = []
+        used_floor_names: set[str] = set()
+        for idx, room in enumerate(rooms, start=1):
+            all_inner_segments.extend(
+                _compute_inner_wall_segments(
+                    room["pts"], room["thicknesses"], z=min_elevation_m + 0.02
+                )
+            )
+
+            # Match a room label whose anchor falls inside this room polygon
+            matched_label = None
+            for lbl in parsed_labels:
+                if not lbl["matched"] and _point_in_polygon(lbl["x"], lbl["y"], room["pts"]):
+                    matched_label = lbl
+                    lbl["matched"] = True
+                    lbl["area"] = round(room["area"], 2)
+                    break
+
+            if build_floor:
+                if matched_label is not None:
+                    base_name = f"Floor_{matched_label['name']}"
+                    name = base_name
+                    suffix = 2
+                    while name in used_floor_names:
+                        name = f"{base_name}_{suffix}"
+                        suffix += 1
+                else:
+                    name = "Floor" if len(rooms) == 1 else f"Floor_{idx:02d}"
+                used_floor_names.add(name)
+
+                floor_obj = _create_floor_slab(
+                    name,
+                    room["pts"],
+                    min_elevation_m,
+                    plan_col,
+                    is_balcony=room["is_balcony"],
+                )
+                floor_obj["room_area_m2"] = round(room["area"], 2)
+                if matched_label is not None:
+                    floor_obj["room_name"] = matched_label["name"]
+                floor_created += 1
+        plan_col["inner_wall_segments"] = all_inner_segments
     elif "inner_wall_segments" in plan_col:
         del plan_col["inner_wall_segments"]
+
+    # Create Room_<Name> Empty markers and store room_labels_json for live viewport overlay
+    label_records = []
+    for lbl in parsed_labels:
+        _create_room_marker(
+            lbl["name"],
+            (lbl["x"], lbl["y"], lbl["z"] + 0.05),
+            lbl["area"],
+            plan_col,
+        )
+        label_records.append(
+            {
+                "name": lbl["name"],
+                "x": lbl["x"],
+                "y": lbl["y"],
+                "z": lbl["z"] + 0.08,
+                "area": lbl["area"],
+            }
+        )
+        label_created += 1
+
+    if label_records:
+        plan_col["room_labels_json"] = json.dumps(label_records)
+    elif "room_labels_json" in plan_col:
+        del plan_col["room_labels_json"]
+
+    # 5. Create door and window opening clearance zones inside OpeningClearances
+    clearances_created = 0
+    if build_clearances and clear_col is not None:
+        door_clear_mat = get_or_create_clearance_material(
+            "DoorClearanceMaterial", (0.95, 0.52, 0.12, 0.30)
+        )
+        win_clear_mat = get_or_create_clearance_material(
+            "WindowClearanceMaterial", (0.18, 0.68, 0.96, 0.25)
+        )
+
+        for i, entity in enumerate(doors, start=1):
+            props = entity["props"]
+            wid = props["wallId"]
+            if wid not in wall_meta:
+                continue
+            _create_door_clearance(
+                f"DoorClearance_{i:02d}",
+                wall_meta[wid],
+                to_m(props["offset"]),
+                to_m(props["width"]),
+                to_m(props.get("height", 2100.0)),
+                str(props.get("hinge", "start")),
+                int(props.get("side", 1)),
+                door_clear_mat,
+                clear_col,
+            )
+            clearances_created += 1
+
+        for i, entity in enumerate(windows, start=1):
+            props = entity["props"]
+            wid = props["wallId"]
+            if wid not in wall_meta:
+                continue
+            _create_window_clearance(
+                f"WindowClearance_{i:02d}",
+                wall_meta[wid],
+                to_m(props["offset"]),
+                to_m(props["width"]),
+                to_m(props.get("height", 1200.0)),
+                to_m(props.get("sill", 900.0)),
+                rooms,
+                props.get("hinge"),
+                win_clear_mat,
+                clear_col,
+            )
+            clearances_created += 1
+
+        clear_col.hide_select = True
+        clear_col.hide_viewport = prev_clear_hide_viewport
 
     # Restore FloorPlan lock/visibility state on collection and newly generated objects
     plan_col.hide_select = prev_col_hide_select
@@ -618,6 +1179,8 @@ def update_floorplan(
         "doors": door_count,
         "windows": window_count,
         "floor": floor_created,
+        "labels": label_created,
+        "clearances": clearances_created,
     }
 
 
@@ -636,6 +1199,7 @@ def main() -> None:
         is_fresh=not updating_existing,
         recenter=args.recenter,
         build_floor=not args.no_floor,
+        build_clearances=not args.no_clearances,
     )
 
     bpy.ops.wm.save_as_mainfile(filepath=str(args.output_path))
@@ -644,7 +1208,8 @@ def main() -> None:
         f"{mode_label} Blender file: {args.output_path} "
         f"(replaced {stats['removed']} old plan objects -> "
         f"{stats['walls']} walls, {stats['doors']} doors, "
-        f"{stats['windows']} windows, {stats['floor']} floor)"
+        f"{stats['windows']} windows, {stats['floor']} floors, "
+        f"{stats['labels']} room labels, {stats['clearances']} opening clearances)"
     )
 
 
